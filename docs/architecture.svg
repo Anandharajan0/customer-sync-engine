@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" width="960" height="450" role="img" aria-label="Syncit Architecture">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#6e7681" />
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff" />
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="960" height="450" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5" />
+
+  <!-- Header -->
+  <text x="28" y="34" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">syncit</text>
+  <text x="84" y="34" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">single-tx event ledger, deterministic projections, and lease-guarded workflows</text>
+  <line x1="28" y1="48" x2="932" y2="48" stroke="#21262d" stroke-width="1" />
+
+  <!-- Row 1: Sources -> Ingestion -> Postgres Ledger -->
+  <!-- Box 1: External Sources -->
+  <rect x="28" y="74" width="176" height="114" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+  <text x="116" y="98" text-anchor="middle" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600">External Sources</text>
+  <text x="116" y="120" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Stripe · HubSpot</text>
+  <text x="116" y="138" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Salesforce · Slack</text>
+  <text x="116" y="156" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Sheets · Analytics</text>
+  <text x="116" y="176" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">idempotency_key + JSON</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="204" y1="131" x2="244" y2="131" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arrow)" />
+
+  <!-- Box 2: Ingestion API -->
+  <rect x="246" y="74" width="236" height="114" rx="8" fill="#161b22" stroke="#388bfd" stroke-opacity="0.6" stroke-width="1.2" />
+  <text x="364" y="98" text-anchor="middle" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600">Ingestion Gateway (cmd/api)</text>
+  <text x="364" y="120" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">POST /v1/events</text>
+  <text x="364" y="138" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Bearer SHA-256 tenant auth</text>
+  <text x="364" y="156" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Canonical JSON payload hash</text>
+  <text x="364" y="176" text-anchor="middle" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">202 new · 200 dup · 409 conflict</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="482" y1="131" x2="532" y2="131" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arrow-blue)" />
+  <text x="507" y="120" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">1 tx</text>
+
+  <!-- Box 3: Postgres 16 Core -->
+  <rect x="534" y="66" width="398" height="130" rx="8" fill="#161b22" stroke="#2ea043" stroke-opacity="0.7" stroke-width="1.3" />
+  <text x="733" y="88" text-anchor="middle" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600">PostgreSQL 16 (Single ACID Transaction + RLS)</text>
+
+  <rect x="548" y="100" width="118" height="82" rx="6" fill="#0d1117" stroke="#30363d" />
+  <text x="607" y="120" text-anchor="middle" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">aggregate_heads</text>
+  <text x="607" y="140" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Row-locked</text>
+  <text x="607" y="156" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">contiguous agg_seq</text>
+  <text x="607" y="172" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">(1..N, zero gaps)</text>
+
+  <rect x="674" y="100" width="122" height="82" rx="6" fill="#0d1117" stroke="#30363d" />
+  <text x="735" y="120" text-anchor="middle" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">events (ledger)</text>
+  <text x="735" y="140" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Append-only</text>
+  <text x="735" y="156" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">UPDATE/DELETE</text>
+  <text x="735" y="172" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">revoked on syncit_app</text>
+
+  <rect x="804" y="100" width="114" height="82" rx="6" fill="#0d1117" stroke="#30363d" />
+  <text x="861" y="120" text-anchor="middle" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">river_job</text>
+  <text x="861" y="140" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Transactional</text>
+  <text x="861" y="156" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">outbox via</text>
+  <text x="861" y="172" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">InsertTx</text>
+
+  <!-- Arrow Down: river_job -> Workers -->
+  <path d="M 861 196 L 861 230 L 760 230 L 760 256" fill="none" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arrow)" />
+
+  <!-- Row 2 (Right to Left flow): Workers -> Projections & Replay -> Workflows & AI -->
+  <!-- Box 4: Distributed Workers -->
+  <rect x="640" y="258" width="292" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+  <text x="786" y="282" text-anchor="middle" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600">River Workers (cmd/worker)</text>
+  <text x="786" y="306" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">FOR UPDATE on customer_projections</text>
+  <text x="786" y="326" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Ordered agg_seq drain + idempotent ack</text>
+  <text x="786" y="346" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">JobSnooze on out-of-order arrivals</text>
+  <text x="786" y="366" text-anchor="middle" fill="#d29922" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Poison events -&gt; event_dlq_anomalies</text>
+  <text x="786" y="390" text-anchor="middle" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Zero skipped sequences under worker crash</text>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="640" y1="332" x2="600" y2="332" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arrow)" />
+
+  <!-- Box 5: LWW Projections, Scoring & Replay -->
+  <rect x="316" y="258" width="282" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+  <text x="457" y="282" text-anchor="middle" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600">Projections, Scoring &amp; Replay</text>
+  <text x="457" y="306" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Per-attr (occurred_at, agg_seq) LWW</text>
+  <text x="457" y="326" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Health score [0..100] + factor lineage</text>
+  <text x="457" y="346" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">v1 vs v2 generation diff</text>
+  <text x="457" y="366" text-anchor="middle" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Replay isolated (0 side effects)</text>
+  <text x="457" y="390" text-anchor="middle" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">Atomic promotion: building -&gt; ready -&gt; active</text>
+
+  <!-- Arrow 5 -> 6 -->
+  <line x1="316" y1="332" x2="276" y2="332" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arrow)" />
+
+  <!-- Box 6: Workflows & AI Guardrails -->
+  <rect x="28" y="258" width="246" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+  <text x="151" y="282" text-anchor="middle" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600">Workflows &amp; AI Guardrails</text>
+  <text x="151" y="306" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">30s dispatch lease on workflow_steps</text>
+  <text x="151" y="326" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Epoch Idempotency-Key on redrive</text>
+  <text x="151" y="346" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Circuit-breaker HTTP dispatcher</text>
+  <text x="151" y="366" text-anchor="middle" fill="#a371f7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">AI budget, schema &amp; citation checks</text>
+  <text x="151" y="390" text-anchor="middle" fill="#6e7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">At-least-once outbound with human gate</text>
+
+  <!-- Footer -->
+  <text x="28" y="432" fill="#6e7681" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">Verified against PostgreSQL 16 (go test -race, govulncheck) · Tenant isolation via FORCE ROW LEVEL SECURITY</text>
+</svg>
