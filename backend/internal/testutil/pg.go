@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 const (
 	defaultAdminURL = "postgres://postgres:postgres@127.0.0.1:55432/postgres?sslmode=disable"
 )
+
+var testDBSeq atomic.Uint64
 
 // TestDB holds isolated PostgreSQL pools for integration tests.
 type TestDB struct {
@@ -45,7 +48,7 @@ func SetupTestDB(t *testing.T) *TestDB {
 		t.Fatalf("connect postgres for test setup (%s): %v", baseAdminURL, err)
 	}
 
-	dbName := fmt.Sprintf("syncit_test_%d", time.Now().UnixNano())
+	dbName := fmt.Sprintf("syncit_test_%d_%d_%d", os.Getpid(), time.Now().UnixNano(), testDBSeq.Add(1))
 	if _, err := rootPool.Exec(ctx, fmt.Sprintf(`CREATE DATABASE %s`, dbName)); err != nil {
 		rootPool.Close()
 		t.Fatalf("create test database %s: %v", dbName, err)

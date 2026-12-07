@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,25 +13,8 @@ import (
 	"github.com/Anandharajan0/customer-sync-engine/internal/config"
 	"github.com/Anandharajan0/customer-sync-engine/internal/db"
 	"github.com/Anandharajan0/customer-sync-engine/internal/observability"
+	"github.com/Anandharajan0/customer-sync-engine/internal/worker"
 )
-
-// NoopHeartbeatArgs is a foundation River job used to verify worker lifecycle in Phase 1.
-type NoopHeartbeatArgs struct {
-	Message string `json:"message"`
-}
-
-func (NoopHeartbeatArgs) Kind() string { return "system.noop_heartbeat" }
-
-type noopHeartbeatWorker struct {
-	river.WorkerDefaults[NoopHeartbeatArgs]
-	logger *slog.Logger
-}
-
-func (w *noopHeartbeatWorker) Work(ctx context.Context, job *river.Job[NoopHeartbeatArgs]) error {
-	raw, _ := json.Marshal(job.Args)
-	w.logger.Info("processed heartbeat job", "job_id", job.ID, "args", string(raw))
-	return nil
-}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -54,7 +35,7 @@ func main() {
 	defer pool.Close()
 
 	workers := river.NewWorkers()
-	river.AddWorker(workers, &noopHeartbeatWorker{logger: logger})
+	river.AddWorker(workers, worker.NewProcessAggregateEventWorker(pool, logger, worker.FaultHooks{}))
 
 	riverClient, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
 		Queues: map[string]river.QueueConfig{
@@ -80,6 +61,5 @@ func main() {
 	if err := riverClient.Stop(shutdownCtx); err != nil && ctx.Err() == nil {
 		logger.Error("river worker graceful stop error", "error", err)
 	}
-	// Allow brief flush of pending logs.
 	time.Sleep(50 * time.Millisecond)
 }
