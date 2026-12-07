@@ -1,0 +1,60 @@
+# Binaries & build outputs
+bin/
+dist/
+build/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Go
+/vendor/
+*.prof
+*.pprof
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+credentials*.json
+secrets/
+
+# Local databases & runtime state
+*.db
+*.sqlite
+*.sqlite3
+pgdata/
+data/
+tmp/
+logs/
+*.log
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# TLA+ state / TLC output
+states/
+*.st
+MC.out
