@@ -1,72 +1,50 @@
-# Syncit (`customer-sync-engine`)
+# syncit
 
-Deterministic, replayable, fault-tolerant customer intelligence and durable workflow automation infrastructure.
+Customer event ledger, state reconstruction, and workflow engine built in Go and Postgres.
 
-> [!NOTE]
-> **Project Status:** Phase 1 (Project restoration and engineering foundations) — actively restoring and building from a clean baseline after local project files were lost. No benchmarks or production guarantees are claimed until verified against real source code and tests.
+Most customer-sync pipelines are webhook handlers writing straight to mutable rows. When webhooks retry, arrive out of order, or fail mid-request, state silently drifts and there's no way to tell why a health score changed or why an alert fired.
 
-## Why Syncit Exists
+Syncit keeps an append-only event log in Postgres and derives customer state and workflow triggers from that log.
 
-B2B customer success teams rely on fragmented signals across Salesforce, HubSpot, Stripe, Slack, spreadsheets, and product analytics. Most integration pipelines are fragile CRUD sync scripts that silently drop events, double-fire webhooks under retries, corrupt state on out-of-order delivery, and cannot explain why a customer health score dropped or why an automated workflow triggered.
+## How it works
 
-Syncit treats customer synchronization and intelligence as a **deterministic distributed systems problem**:
+1. **Ingestion (`POST /v1/events`)** validates the payload, computes a canonical SHA-256 hash, increments a row-locked per-customer sequence (`aggregate_heads`), inserts the event, and enqueues a River job inside one Postgres transaction.
+   - Same `idempotency_key` + same payload hash returns the original receipt (`200`).
+   - Same `idempotency_key` + different payload hash fails with `409 Conflict`.
+   - The runtime Postgres role (`syncit_app`) has `UPDATE` and `DELETE` revoked on `events`, with row-level security enforced per tenant.
+2. **Workers & Projections** drain events per aggregate in `agg_seq` order (snoozing out-of-order jobs and isolating poison payloads into `event_dlq_anomalies`). Reducers track per-attribute `(occurred_at, agg_seq)` watermarks so late webhooks converge to the same state as ordered history.
+3. **Health Scoring & Replay** compute `0-100` scores with factor breakdowns and source `event_id` lineage. Replays build in an isolated `generation_id` without external side effects before atomic promotion.
+4. **Workflows & Connectors** handle outbound webhooks and alerts with dispatch leases, circuit breakers, retry exhaustion tracking, and schema/citation checks on AI-generated escalation briefs.
 
-- **Immutable Event Ledger:** Every external signal is validated and recorded once per tenant-scoped identity with contiguous per-aggregate sequences.
-- **Transactional Outbox via River Queue:** Event persistence, sequence allocation, and River job insertion happen inside a single PostgreSQL `SERIALIZABLE` / row-locked transaction.
-- **Deterministic Projections & Time-Travel Replay:** Customer state, health scores, and decision lineage are derived from ordered event streams into isolated projection generations—allowing engineers to replay history, compare algorithm versions, and audit every automated decision without triggering live external side effects.
-- **Controlled Durable Workflows:** Multi-step workflow actions and bounded AI agent proposals execute with explicit idempotency keys, circuit breakers, and full audit trails.
+## Running locally
 
-## Architecture Overview
+Start Postgres 16 (or point `SYNCIT_DATABASE_URL` and `SYNCIT_ADMIN_DATABASE_URL` at an existing instance):
 
-```
-External Apps (Stripe, HubSpot, Salesforce, Slack, Analytics)
-        │
-        ▼
-Go Ingestion Gateway (Validation, Tenant Auth, Backpressure, OTel)
-        │  Single ACID PostgreSQL Transaction
-        ▼
-PostgreSQL Immutable Event Ledger + Aggregate Sequence + River Job
-        │
-        ▼
-Concurrent Distributed River Workers (Row/Ad-hoc Concurrency, Retries, Crash Recovery)
-        │
-        ▼
-Deterministic Reducers & Projection Cursors (Versioned Generations)
-        │
-        ▼
-Explainable Intelligence Engine (Lineage-backed Health Scoring & Risk Detection)
-        │
-        ▼
-Durable Workflow Orchestration (Idempotent Side Effects & Guarded AI Agents)
-        │
-        ▼
-Engineering Control Center (React + TypeScript + Tailwind + shadcn/ui + Failure Lab)
+```powershell
+.\scripts\pg-local.ps1 -Action start -Port 55432
 ```
 
-## Documentation Map
+Run migrations and tests:
 
-| Document | Purpose |
-| :--- | :--- |
-| [AGENTS.md](./AGENTS.md) | Operating rules, workspace layout, verification discipline, and agent collaboration protocol |
-| [SPECIFICATION.md](./SPECIFICATION.md) | Functional and non-functional requirements, API contracts, tenant model, and correctness semantics |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | Modular Go monolith structure, data flow, PostgreSQL schema design, River integration, and UI architecture |
-| [INVARIANTS.md](./INVARIANTS.md) | System invariants, enforcement mechanisms, formal verification targets (TLA+), and explicit guarantee limits |
-| [FAILURE_MODEL.md](./FAILURE_MODEL.md) | Threat/failure taxonomy (crashes, duplicates, network partitions, DB outages, poison pills) and recovery proofs |
-| [ROADMAP.md](./ROADMAP.md) | 9-phase incremental engineering roadmap from foundations to outreach |
-| [DECISIONS.md](./DECISIONS.md) | Architecture Decision Records (ADRs) with alternatives considered and tradeoffs |
-| [BENCHMARKS.md](./BENCHMARKS.md) | Benchmark methodology, hardware specification, targets vs. verified results |
-| [PROJECT_CONTEXT.md](./PROJECT_CONTEXT.md) | Mission, business context, domain vocabulary, and target integrations |
-| [PROGRESS.md](./PROGRESS.md) | Verified milestone tracker (only verified code & passing tests count) |
-| [SESSION_REPORT.md](./SESSION_REPORT.md) | Live engineering log: commits, PRs, test evidence, blockers, and next steps |
+```powershell
+cd backend
+$env:SYNCIT_DATABASE_URL = "postgres://syncit_app:syncit_dev_pass@127.0.0.1:55432/syncit?sslmode=disable"
+$env:SYNCIT_ADMIN_DATABASE_URL = "postgres://postgres:postgres@127.0.0.1:55432/syncit?sslmode=disable"
 
-## Technology Stack
+go run ./cmd/migrate
+go test -race -count=1 ./...
+```
 
-- **Backend:** Go (modular monolith: API gateway + distributed River worker processes)
-- **Database & Queue:** PostgreSQL 16 + [River Queue](https://riverqueue.com/)
-- **Frontend:** React, TypeScript, TailwindCSS, shadcn/ui
-- **Observability:** OpenTelemetry, Go `pprof`
-- **Testing & Verification:** Real PostgreSQL integration tests, `go test -race`, fuzzing, seeded model-based tests, k6, Toxiproxy, TLA+/TLC, `govulncheck`, Trivy
+Start the API and worker:
 
-## Quick Start
+```powershell
+go run ./cmd/api
+go run ./cmd/worker
+```
 
-*(Build and run commands will be populated as Phase 2 establishes the Go module, database migrations, and local runner scripts.)*
+## Design docs
+
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — module layout and schema
+- [INVARIANTS.md](./INVARIANTS.md) — transaction, sequence, and isolation guarantees + limits
+- [FAILURE_MODEL.md](./FAILURE_MODEL.md) — crash, duplicate, and poison-event failure matrix
+- [DECISIONS.md](./DECISIONS.md) — ADRs and tradeoffs
