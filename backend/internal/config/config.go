@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type Config struct {
 	PprofEnabled      bool
 	WebhookSecret     string
 	WorkflowTargetURL string
+	CORSOrigins       []string
 }
 
 // LoadFromEnv loads configuration from environment variables with safe development defaults.
@@ -40,6 +42,7 @@ func LoadFromEnv() (Config, error) {
 		PprofEnabled:      getEnvBool("SYNCIT_PPROF_ENABLED", false),
 		WebhookSecret:     os.Getenv("SYNCIT_WEBHOOK_SECRET"),
 		WorkflowTargetURL: os.Getenv("SYNCIT_WORKFLOW_TARGET_URL"),
+		CORSOrigins:       parseCSV(getEnv("SYNCIT_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")),
 	}
 
 	if cfg.AdminDatabaseURL == "" {
@@ -103,4 +106,15 @@ func getEnvDuration(key string, fallback time.Duration) time.Duration {
 		}
 	}
 	return fallback
+}
+
+func parseCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

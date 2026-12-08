@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
 	"github.com/Anandharajan0/customer-sync-engine/internal/connectors"
 	"github.com/Anandharajan0/customer-sync-engine/internal/ingestion"
@@ -22,16 +24,24 @@ import (
 
 // ServerConfig configures the Syncit HTTP gateway handler.
 type ServerConfig struct {
-	Pool          *pgxpool.Pool
-	Ingestor      *ingestion.Service
-	Logger        *slog.Logger
-	PprofEnabled  bool
-	WebhookSecret string
+	Pool              *pgxpool.Pool
+	Ingestor          *ingestion.Service
+	RiverClient       *river.Client[pgx.Tx]
+	Logger            *slog.Logger
+	PprofEnabled      bool
+	WebhookSecret     string
+	WorkflowTargetURL string
+	CORSOrigins       []string
 }
 
-// NewHandler builds the HTTP router for health checks, event ingestion, webhooks, and diagnostics.
+type handlerEnv struct {
+	cfg ServerConfig
+}
+
+// NewHandler builds the HTTP router for health checks, event ingestion, webhooks, control center APIs, and diagnostics.
 func NewHandler(cfg ServerConfig) http.Handler {
 	mux := http.NewServeMux()
+	env := &handlerEnv{cfg: cfg}
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -50,15 +60,26 @@ func NewHandler(cfg ServerConfig) http.Handler {
 	mux.HandleFunc("POST /v1/events", handleIngestEvent(cfg))
 	mux.HandleFunc("POST /v1/webhooks/{source}", handleIngestWebhook(cfg))
 
+	// Control Center & Time-Travel APIs
+	mux.HandleFunc("GET /v1/control/overview", env.handleControlOverview)
+	mux.HandleFunc("GET /v1/control/events", env.handleControlEvents)
+	mux.HandleFunc("GET /v1/control/customers", env.handleControlCustomers)
+	mux.HandleFunc("GET /v1/control/customers/{id}/timeline", env.handleCustomerTimeline)
+	mux.HandleFunc("POST /v1/control/replay", env.handleControlReplay)
+	mux.HandleFunc("POST /v1/control/generations/{id}/promote", env.handlePromoteGeneration)
+	mux.HandleFunc("GET /v1/control/workflows", env.handleControlWorkflows)
+	mux.HandleFunc("POST /v1/control/workflows/{id}/approve", env.handleApproveWorkflow)
+	mux.HandleFunc("POST /v1/control/lab/run", env.handleFailureLabRun)
+
 	if cfg.PprofEnabled {
-		mux.HandleFunc("GET /debug/pprof/", pprof.Index)
-		mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
-		mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
-		mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
-		mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+		mux.HandleFunc("GET /debug/pprof/", env.requireAuth(pprof.Index))
+		mux.HandleFunc("GET /debug/pprof/cmdline", env.requireAuth(pprof.Cmdline))
+		mux.HandleFunc("GET /debug/pprof/profile", env.requireAuth(pprof.Profile))
+		mux.HandleFunc("GET /debug/pprof/symbol", env.requireAuth(pprof.Symbol))
+		mux.HandleFunc("GET /debug/pprof/trace", env.requireAuth(pprof.Trace))
 	}
 
-	return mux
+	return corsMiddleware(cfg.CORSOrigins, mux)
 }
 
 func handleIngestEvent(cfg ServerConfig) http.HandlerFunc {
@@ -178,4 +199,39 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (h *handlerEnv) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := h.authenticate(w, r); !ok {
+			return
+		}
+		next(w, r)
+	}
+}
+
+func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
+	allowed := make(map[string]struct{}, len(allowedOrigins))
+	for _, origin := range allowedOrigins {
+		if trimmed := strings.TrimSpace(origin); trimmed != "" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			if _, ok := allowed[origin]; ok {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
