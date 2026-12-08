@@ -49,3 +49,41 @@ Every significant technical choice is documented here with context, alternatives
   2. *SQLite/in-memory mock for local tests:* Violates correctness requirements—SQLite lacks PostgreSQL `FOR UPDATE`, `FORCE ROW LEVEL SECURITY`, `JSONB`, and River Queue semantics.
 - **Why chosen approach is preferable:** Official PostgreSQL 16 binaries run natively on Windows using minimal RAM while providing 100% real PostgreSQL semantics for River Queue, RLS, and transactional concurrency tests; Docker Compose remains first-class for Linux CI and Toxiproxy environments.
 - **Verification:** Local integration test suite running against real PostgreSQL 16 + CI workflow running on GitHub Actions Linux runners.
+
+---
+
+## ADR-005: Deterministic Canonical JSON Hashing for Idempotency Conflict Detection
+- **Status:** Accepted (Phase 2)
+- **What is being built:** A canonical serializer (`internal/ingestion/canonical.go`) that hashes `(source, event_type, aggregate_type, aggregate_id, occurred_at.UTC().Format(time.RFC3339Nano), schema_version, canonical_json(payload))` with SHA-256 into `payload_hash`.
+- **Why it is necessary:** Webhook senders or SDKs frequently re-serialize the same logical JSON object with different whitespace or map key ordering on retries. Raw byte hashing would falsely treat harmless key reordering as a `409 Conflict`, while skipping payload comparison altogether would silently drop conflicting mutations reusing an idempotency key.
+- **Alternatives considered:**
+  1. *Hash raw HTTP request body bytes:* Produces false `409` conflicts when JSON keys are reordered or pretty-printed on retry.
+  2. *Ignore payload differences on duplicate `idempotency_key`:* Violates INV-2 by masking producer bugs or malicious/accidental key collisions.
+- **Why chosen approach is preferable:** Recursive key-sorted canonical JSON encoding ensures semantically identical payloads produce the exact same SHA-256 digest while detecting any true value, timestamp, type, or schema mismatch deterministically.
+- **Verification:** Unit tests for key-order invariance, numeric/nested object canonicalization, whitespace invariance, and conflict detection tests against PostgreSQL.
+
+---
+
+## ADR-006: Bounded Semaphore Backpressure & Ambiguous Commit Recovery
+- **Status:** Accepted (Phase 2)
+- **What is being built:** An in-flight concurrency gate (`SYNCIT_INGEST_MAX_INFLIGHT`) returning `429 Too Many Requests` / `503 Service Unavailable` with `Retry-After` on saturation, paired with idempotent conflict lookup (`ON CONFLICT DO NOTHING` + `SELECT` comparison) for safe client retry after ambiguous commits.
+- **Why it is necessary:** Under traffic bursts or PostgreSQL slowdowns, unbounded goroutine spawning exhausts memory and connection pools, degrading tail latency for all tenants. Meanwhile, network drops right after `tx.Commit()` leave clients uncertain whether an event was persisted.
+- **Alternatives considered:**
+  1. *Wait indefinitely for a DB pool connection:* Causes request pileup, OOM crashes, and cascading timeouts.
+  2. *Two-phase client confirmation:* Doubles round trips and complicates webhook integrations.
+- **Why chosen approach is preferable:** Fast load shedding protects database stability, and deterministic idempotency lookup lets any client recover the exact `{event_id, agg_seq, ledger_seq}` receipt on retry after an ambiguous commit.
+- **Verification:** Saturation tests asserting `429`/`503` under tight inflight limits, plus post-commit fault-hook tests verifying safe retry receipt recovery.
+
+---
+
+## ADR-007: Transactional Projection Cursors, Ordered Sequence Draining & Poison-Pill Isolation
+- **Status:** Accepted (Phase 3)
+- **What is being built:** Distributed River worker (`internal/worker`) processing `syncit.process_aggregate_event` inside a tenant-scoped PostgreSQL transaction with `FOR UPDATE` locking on `(tenant_id, generation_id, aggregate_type, aggregate_id)` in `customer_projections`, draining events strictly in `agg_seq` order (`WHERE agg_seq > last_applied_agg_seq ORDER BY agg_seq ASC`).
+- **Why it is necessary:** Even though ingestion allocates strictly contiguous `agg_seq` values (`1, 2, 3...`), concurrent River workers may pick up `agg_seq=2` before `agg_seq=1` commits or executes. Applying `agg_seq=2` directly would corrupt projection state or violate monotonic sequence invariants. Additionally, worker crashes after committing projection state (before River marks the job complete) or malformed poison events must neither duplicate state nor block other aggregates.
+- **Alternatives considered:**
+  1. *Global single-threaded worker queue:* Sacrifices horizontal worker throughput across tenants and customers.
+  2. *Per-aggregate River queue / external distributed lock (Redis):* Adds dynamic queue explosion or split-brain lock expiration risks between Redis and PostgreSQL.
+- **Why chosen approach is preferable:** PostgreSQL row-level locking on `customer_projections` (plus `INSERT ... ON CONFLICT DO NOTHING` row initialization before `SELECT ... FOR UPDATE`) serializes execution strictly per aggregate inside the exact ACID transaction that updates `state` and `last_applied_agg_seq`. If `agg_seq <= last_applied_agg_seq`, the worker exits idempotently (handling post-commit crash redelivery); if intermediate sequences haven't committed yet or a gap is detected, it snoozes (`river.JobSnooze`) without burning retry attempts; permanent validation/reducer errors wrap `river.JobCancel` (dead-letter/discarded) while transient errors retry with exponential backoff.
+- **Verification:** Real PostgreSQL + River Worker integration tests covering out-of-order job arrival, worker crash before commit, worker crash after commit before ack, panic recovery, and poison-pill isolation.
+
+

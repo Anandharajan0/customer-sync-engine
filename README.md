@@ -1,72 +1,54 @@
-# Syncit (`customer-sync-engine`)
+# syncit
 
-Deterministic, replayable, fault-tolerant customer intelligence and durable workflow automation infrastructure.
+[![Syncit CI](https://github.com/Anandharajan0/customer-sync-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Anandharajan0/customer-sync-engine/actions/workflows/ci.yml)
+![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 
-> [!NOTE]
-> **Project Status:** Phase 1 (Project restoration and engineering foundations) — actively restoring and building from a clean baseline after local project files were lost. No benchmarks or production guarantees are claimed until verified against real source code and tests.
+Customer event ledger, deterministic state reconstruction, and durable workflow engine built in Go and Postgres.
 
-## Why Syncit Exists
+Most customer-sync tools just wire webhook handlers directly into mutable database tables. When webhooks retry, show up out of order, or time out mid-flight, rows silently drift and nobody can explain why a health score dropped or why an alert fired.
 
-B2B customer success teams rely on fragmented signals across Salesforce, HubSpot, Stripe, Slack, spreadsheets, and product analytics. Most integration pipelines are fragile CRUD sync scripts that silently drop events, double-fire webhooks under retries, corrupt state on out-of-order delivery, and cannot explain why a customer health score dropped or why an automated workflow triggered.
+Syncit treats customer state as a log problem: keep every incoming event immutable in Postgres, derive customer projections from that log, and tie every score and workflow back to the exact event IDs that caused it.
 
-Syncit treats customer synchronization and intelligence as a **deterministic distributed systems problem**:
+![Syncit Architecture](./docs/architecture.svg)
 
-- **Immutable Event Ledger:** Every external signal is validated and recorded once per tenant-scoped identity with contiguous per-aggregate sequences.
-- **Transactional Outbox via River Queue:** Event persistence, sequence allocation, and River job insertion happen inside a single PostgreSQL `SERIALIZABLE` / row-locked transaction.
-- **Deterministic Projections & Time-Travel Replay:** Customer state, health scores, and decision lineage are derived from ordered event streams into isolated projection generations—allowing engineers to replay history, compare algorithm versions, and audit every automated decision without triggering live external side effects.
-- **Controlled Durable Workflows:** Multi-step workflow actions and bounded AI agent proposals execute with explicit idempotency keys, circuit breakers, and full audit trails.
+## What it does
 
-## Architecture Overview
+- **Single-transaction ingestion (`POST /v1/events`)** — validates the event, computes a canonical SHA-256 payload hash, bumps a row-locked per-customer sequence (`aggregate_heads`), appends to `events`, and enqueues the River job in one Postgres transaction. Retries return the original receipt (`200`), conflicting payload reuse returns `409 Conflict`, and aborted commits leave zero partial state.
+- **Tenant isolation in the database** — the runtime role (`syncit_app`) has `UPDATE` and `DELETE` revoked on `events`, with `FORCE ROW LEVEL SECURITY` scoping reads and writes to `app.current_tenant_id`.
+- **Ordered workers & out-of-order convergence** — workers lock `customer_projections` per aggregate, drain missing `agg_seq` events in order, snooze (`river.JobSnooze`) if an earlier sequence hasn't landed yet, and route bad payloads to `event_dlq_anomalies`. Reducers track per-attribute `(occurred_at, agg_seq)` watermarks so late webhooks converge to the same state as ordered history.
+- **Explainable scoring & isolated replay** — computes `0–100` customer health scores with factor breakdowns and `evidence_event_ids`. Replays rebuild into a separate `generation_id` with zero external side effects before atomic promotion.
+- **Lease-guarded workflows** — outbound webhook/alert steps acquire a 30-second database lease before firing `POST` requests behind a circuit breaker, bump an epoch `Idempotency-Key` on re-drive, and enforce token/cost caps and citation grounding on AI-generated escalation briefs.
 
-```
-External Apps (Stripe, HubSpot, Salesforce, Slack, Analytics)
-        │
-        ▼
-Go Ingestion Gateway (Validation, Tenant Auth, Backpressure, OTel)
-        │  Single ACID PostgreSQL Transaction
-        ▼
-PostgreSQL Immutable Event Ledger + Aggregate Sequence + River Job
-        │
-        ▼
-Concurrent Distributed River Workers (Row/Ad-hoc Concurrency, Retries, Crash Recovery)
-        │
-        ▼
-Deterministic Reducers & Projection Cursors (Versioned Generations)
-        │
-        ▼
-Explainable Intelligence Engine (Lineage-backed Health Scoring & Risk Detection)
-        │
-        ▼
-Durable Workflow Orchestration (Idempotent Side Effects & Guarded AI Agents)
-        │
-        ▼
-Engineering Control Center (React + TypeScript + Tailwind + shadcn/ui + Failure Lab)
+## Running locally
+
+Start a local Postgres 16 instance (or set `SYNCIT_DATABASE_URL` and `SYNCIT_ADMIN_DATABASE_URL` to your own):
+
+```powershell
+.\scripts\pg-local.ps1 -Action start -Port 55432
 ```
 
-## Documentation Map
+Run migrations and the full `-race` test suite:
 
-| Document | Purpose |
-| :--- | :--- |
-| [AGENTS.md](./AGENTS.md) | Operating rules, workspace layout, verification discipline, and agent collaboration protocol |
-| [SPECIFICATION.md](./SPECIFICATION.md) | Functional and non-functional requirements, API contracts, tenant model, and correctness semantics |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | Modular Go monolith structure, data flow, PostgreSQL schema design, River integration, and UI architecture |
-| [INVARIANTS.md](./INVARIANTS.md) | System invariants, enforcement mechanisms, formal verification targets (TLA+), and explicit guarantee limits |
-| [FAILURE_MODEL.md](./FAILURE_MODEL.md) | Threat/failure taxonomy (crashes, duplicates, network partitions, DB outages, poison pills) and recovery proofs |
-| [ROADMAP.md](./ROADMAP.md) | 9-phase incremental engineering roadmap from foundations to outreach |
-| [DECISIONS.md](./DECISIONS.md) | Architecture Decision Records (ADRs) with alternatives considered and tradeoffs |
-| [BENCHMARKS.md](./BENCHMARKS.md) | Benchmark methodology, hardware specification, targets vs. verified results |
-| [PROJECT_CONTEXT.md](./PROJECT_CONTEXT.md) | Mission, business context, domain vocabulary, and target integrations |
-| [PROGRESS.md](./PROGRESS.md) | Verified milestone tracker (only verified code & passing tests count) |
-| [SESSION_REPORT.md](./SESSION_REPORT.md) | Live engineering log: commits, PRs, test evidence, blockers, and next steps |
+```powershell
+cd backend
+$env:SYNCIT_DATABASE_URL = "postgres://syncit_app:syncit_dev_pass@127.0.0.1:55432/syncit?sslmode=disable"
+$env:SYNCIT_ADMIN_DATABASE_URL = "postgres://postgres:postgres@127.0.0.1:55432/syncit?sslmode=disable"
 
-## Technology Stack
+go run ./cmd/migrate
+go test -race -count=1 ./...
+```
 
-- **Backend:** Go (modular monolith: API gateway + distributed River worker processes)
-- **Database & Queue:** PostgreSQL 16 + [River Queue](https://riverqueue.com/)
-- **Frontend:** React, TypeScript, TailwindCSS, shadcn/ui
-- **Observability:** OpenTelemetry, Go `pprof`
-- **Testing & Verification:** Real PostgreSQL integration tests, `go test -race`, fuzzing, seeded model-based tests, k6, Toxiproxy, TLA+/TLC, `govulncheck`, Trivy
+Start the API and worker processes:
 
-## Quick Start
+```powershell
+go run ./cmd/api
+go run ./cmd/worker
+```
 
-*(Build and run commands will be populated as Phase 2 establishes the Go module, database migrations, and local runner scripts.)*
+## Design docs
+
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — module layout and schema
+- [INVARIANTS.md](./INVARIANTS.md) — transactional, sequence, and isolation guarantees + limits
+- [FAILURE_MODEL.md](./FAILURE_MODEL.md) — crash, duplicate, and poison-event failure matrix
+- [DECISIONS.md](./DECISIONS.md) — architecture decision records and tradeoffs
