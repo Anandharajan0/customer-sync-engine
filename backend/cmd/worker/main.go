@@ -10,10 +10,13 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
+	"github.com/Anandharajan0/customer-sync-engine/internal/ai"
 	"github.com/Anandharajan0/customer-sync-engine/internal/config"
+	"github.com/Anandharajan0/customer-sync-engine/internal/connectors"
 	"github.com/Anandharajan0/customer-sync-engine/internal/db"
 	"github.com/Anandharajan0/customer-sync-engine/internal/observability"
 	"github.com/Anandharajan0/customer-sync-engine/internal/worker"
+	"github.com/Anandharajan0/customer-sync-engine/internal/workflow"
 )
 
 func main() {
@@ -34,8 +37,16 @@ func main() {
 	}
 	defer pool.Close()
 
+	dispatcher := connectors.NewDispatcher(5*time.Second, connectors.NewCircuitBreaker(5, 30*time.Second))
+	wfEngine := workflow.NewEngine(pool, dispatcher, ai.DeterministicBriefProvider{}, ai.Policy{
+		MaxTokens:     1000,
+		MaxCostMicros: 5000,
+	})
+
+	projWorker := worker.NewProcessAggregateEventWorker(pool, logger, worker.FaultHooks{})
 	workers := river.NewWorkers()
-	river.AddWorker(workers, worker.NewProcessAggregateEventWorker(pool, logger, worker.FaultHooks{}))
+	river.AddWorker(workers, projWorker)
+	river.AddWorker(workers, worker.NewDispatchWorkflowStepWorker(wfEngine, logger))
 
 	riverClient, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
 		Queues: map[string]river.QueueConfig{
@@ -47,6 +58,8 @@ func main() {
 		logger.Error("create river client failed", "error", err)
 		os.Exit(1)
 	}
+
+	projWorker.WithWorkflows(wfEngine, riverClient, cfg.WorkflowTargetURL)
 
 	if err := riverClient.Start(ctx); err != nil {
 		logger.Error("start river worker failed", "error", err)

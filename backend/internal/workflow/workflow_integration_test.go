@@ -200,10 +200,22 @@ func TestConcurrentDispatchBarrierPreventsDoubleFire(t *testing.T) {
 		t.Fatalf("create tenant: %v", err)
 	}
 
+	const racers = 5
 	var calls atomic.Int32
+	var succeeded, blocked atomic.Int32
+	releaseHTTP := make(chan struct{})
+	inFlight := make(chan struct{}, 1)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		time.Sleep(80 * time.Millisecond)
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseHTTP:
+		case <-time.After(5 * time.Second):
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -224,10 +236,8 @@ func TestConcurrentDispatchBarrierPreventsDoubleFire(t *testing.T) {
 		t.Fatalf("trigger workflow: %v", err)
 	}
 
-	const racers = 5
 	barrier := make(chan struct{})
 	var wg sync.WaitGroup
-	var succeeded, blocked atomic.Int32
 
 	for i := 0; i < racers; i++ {
 		wg.Add(1)
@@ -245,6 +255,12 @@ func TestConcurrentDispatchBarrierPreventsDoubleFire(t *testing.T) {
 		}()
 	}
 	close(barrier)
+	<-inFlight
+	deadline := time.Now().Add(5 * time.Second)
+	for blocked.Load() < racers-1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(releaseHTTP)
 	wg.Wait()
 
 	if calls.Load() != 1 || succeeded.Load() != 1 || blocked.Load() != racers-1 {
