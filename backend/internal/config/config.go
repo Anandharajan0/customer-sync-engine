@@ -20,6 +20,8 @@ type Config struct {
 	WorkerConcurrency int
 	ShutdownTimeout   time.Duration
 	PprofEnabled      bool
+	WebhookSecret     string
+	WorkflowTargetURL string
 }
 
 // LoadFromEnv loads configuration from environment variables with safe development defaults.
@@ -36,6 +38,8 @@ func LoadFromEnv() (Config, error) {
 		WorkerConcurrency: getEnvInt("SYNCIT_WORKER_MAX_CONCURRENCY", 16),
 		ShutdownTimeout:   getEnvDuration("SYNCIT_SHUTDOWN_TIMEOUT", 15*time.Second),
 		PprofEnabled:      getEnvBool("SYNCIT_PPROF_ENABLED", false),
+		WebhookSecret:     os.Getenv("SYNCIT_WEBHOOK_SECRET"),
+		WorkflowTargetURL: os.Getenv("SYNCIT_WORKFLOW_TARGET_URL"),
 	}
 
 	if cfg.AdminDatabaseURL == "" {

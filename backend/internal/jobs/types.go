@@ -17,3 +17,17 @@ type ProcessAggregateEventArgs struct {
 func (ProcessAggregateEventArgs) Kind() string {
 	return "syncit.process_aggregate_event"
 }
+
+// DispatchWorkflowStepArgs schedules asynchronous execution of a durable workflow step.
+type DispatchWorkflowStepArgs struct {
+	TenantID    uuid.UUID `json:"tenant_id"`
+	ExecutionID uuid.UUID `json:"execution_id"`
+	ActionKind  string    `json:"action_kind"`
+	TargetURL   string    `json:"target_url"`
+	TraceID     string    `json:"trace_id,omitempty"`
+}
+
+// Kind identifies the River job kind for durable workflow step dispatch.
+func (DispatchWorkflowStepArgs) Kind() string {
+	return "syncit.dispatch_workflow_step"
+}

@@ -45,10 +45,11 @@ func main() {
 
 	ingestor := ingestion.NewService(pool, riverClient, cfg.IngestMaxInflight, ingestion.FaultHooks{})
 	handler := api.NewHandler(api.ServerConfig{
-		Pool:         pool,
-		Ingestor:     ingestor,
-		Logger:       logger,
-		PprofEnabled: cfg.PprofEnabled,
+		Pool:          pool,
+		Ingestor:      ingestor,
+		Logger:        logger,
+		PprofEnabled:  cfg.PprofEnabled,
+		WebhookSecret: cfg.WebhookSecret,
 	})
 
 	srv := &http.Server{

@@ -18,6 +18,7 @@ import (
 	"github.com/Anandharajan0/customer-sync-engine/internal/jobs"
 	"github.com/Anandharajan0/customer-sync-engine/internal/observability"
 	"github.com/Anandharajan0/customer-sync-engine/internal/projection"
+	"github.com/Anandharajan0/customer-sync-engine/internal/workflow"
 )
 
 // FaultHooks enables deterministic crash and barrier injection for testing worker recovery.
@@ -32,9 +33,12 @@ type FaultHooks struct {
 // customer projections and explainable health snapshots inside a single ACID transaction.
 type ProcessAggregateEventWorker struct {
 	river.WorkerDefaults[jobs.ProcessAggregateEventArgs]
-	pool   *pgxpool.Pool
-	logger *slog.Logger
-	hooks  FaultHooks
+	pool              *pgxpool.Pool
+	logger            *slog.Logger
+	hooks             FaultHooks
+	wfEngine          *workflow.Engine
+	riverClient       *river.Client[pgx.Tx]
+	workflowTargetURL string
 }
 
 // NewProcessAggregateEventWorker constructs a distributed projection worker.
@@ -44,6 +48,14 @@ func NewProcessAggregateEventWorker(pool *pgxpool.Pool, logger *slog.Logger, hoo
 		logger: logger,
 		hooks:  hooks,
 	}
+}
+
+// WithWorkflows enables live workflow rule evaluation and River step dispatch after projection updates.
+func (w *ProcessAggregateEventWorker) WithWorkflows(engine *workflow.Engine, rc *river.Client[pgx.Tx], targetURL string) *ProcessAggregateEventWorker {
+	w.wfEngine = engine
+	w.riverClient = rc
+	w.workflowTargetURL = targetURL
+	return w
 }
 
 func (w *ProcessAggregateEventWorker) Work(ctx context.Context, job *river.Job[jobs.ProcessAggregateEventArgs]) error {
@@ -139,6 +151,8 @@ func (w *ProcessAggregateEventWorker) Work(ctx context.Context, job *river.Job[j
 		}
 
 		var latestOccurred time.Time
+		var lastHealth intelligence.HealthResult
+		var processedAny bool
 		expectedSeq := lastApplied + 1
 		for _, ev := range pending {
 			if ev.AggSeq != expectedSeq {
@@ -156,7 +170,10 @@ func (w *ProcessAggregateEventWorker) Work(ctx context.Context, job *river.Job[j
 			if scoreErr != nil {
 				return fmt.Errorf("compute health score: %w", scoreErr)
 			}
-			explBytes, _ := json.Marshal(health.Explanation)
+			explBytes, err := json.Marshal(health.Explanation)
+			if err != nil {
+				return fmt.Errorf("marshal health explanation: %w", err)
+			}
 
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO customer_health_snapshots (
@@ -176,6 +193,8 @@ func (w *ProcessAggregateEventWorker) Work(ctx context.Context, job *river.Job[j
 			state = nextState
 			lastApplied = ev.AggSeq
 			latestOccurred = state.MaxOccurredAt
+			lastHealth = health
+			processedAny = true
 			expectedSeq++
 		}
 
@@ -192,6 +211,32 @@ func (w *ProcessAggregateEventWorker) Work(ctx context.Context, job *river.Job[j
 			WHERE tenant_id = $1 AND generation_id = $2 AND aggregate_type = $3 AND aggregate_id = $4
 		`, args.TenantID, genID, args.AggregateType, args.AggregateID, lastApplied, latestOccurred, string(stateBytes)); err != nil {
 			return fmt.Errorf("update projection cursor: %w", err)
+		}
+
+		if processedAny && w.wfEngine != nil {
+			triggered, wfErr := w.wfEngine.EvaluateAndTriggerTx(
+				ctx, tx, args.TenantID, args.AggregateType, args.AggregateID,
+				lastApplied, state, lastHealth, false,
+			)
+			if wfErr != nil {
+				return fmt.Errorf("evaluate workflow rules: %w", wfErr)
+			}
+			if w.riverClient != nil && w.workflowTargetURL != "" {
+				for _, t := range triggered {
+					if t.Status != "pending" {
+						continue
+					}
+					if _, err := w.riverClient.InsertTx(ctx, tx, jobs.DispatchWorkflowStepArgs{
+						TenantID:    args.TenantID,
+						ExecutionID: t.ExecutionID,
+						ActionKind:  t.ActionKind,
+						TargetURL:   w.workflowTargetURL,
+						TraceID:     args.TraceID,
+					}, nil); err != nil {
+						return fmt.Errorf("enqueue workflow dispatch job: %w", err)
+					}
+				}
+			}
 		}
 
 		if w.hooks.BeforeCommit != nil {

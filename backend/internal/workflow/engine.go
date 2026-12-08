@@ -75,6 +75,13 @@ func (e *Engine) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 	return r, err
 }
 
+// TriggeredExecution summarizes a workflow created during rule evaluation.
+type TriggeredExecution struct {
+	ExecutionID uuid.UUID
+	ActionKind  string
+	Status      string
+}
+
 // EvaluateAndTrigger checks enabled rules for a customer health update (strictly disabled in replayMode)
 // and creates idempotent workflow_executions + workflow_steps.
 func (e *Engine) EvaluateAndTrigger(
@@ -90,94 +97,130 @@ func (e *Engine) EvaluateAndTrigger(
 		return nil, ErrReplaySideEffectBlocked
 	}
 
-	var created []uuid.UUID
+	var ids []uuid.UUID
 	err := db.WithTenantTx(ctx, e.pool, tenantID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT rule_id, name, condition_type, threshold, action_kind, requires_approval
-			FROM workflow_rules
-			WHERE enabled = true
-		`)
+		triggered, err := e.EvaluateAndTriggerTx(ctx, tx, tenantID, aggType, aggID, aggSeq, state, health, replayMode)
 		if err != nil {
-			return fmt.Errorf("load workflow rules: %w", err)
+			return err
 		}
-		var rules []Rule
-		for rows.Next() {
-			var r Rule
-			r.TenantID = tenantID
-			if err := rows.Scan(&r.RuleID, &r.Name, &r.ConditionType, &r.Threshold, &r.ActionKind, &r.RequiresApproval); err != nil {
-				rows.Close()
-				return err
-			}
-			rules = append(rules, r)
-		}
-		rows.Close()
-
-		for _, r := range rules {
-			if !ruleMatches(r, state, health) {
-				continue
-			}
-
-			execID := uuid.New()
-			var insertedID uuid.UUID
-			err := tx.QueryRow(ctx, `
-				INSERT INTO workflow_executions (
-					execution_id, tenant_id, rule_id, aggregate_type, aggregate_id,
-					trigger_agg_seq, trigger_score, status, evidence_event_ids
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)
-				ON CONFLICT (tenant_id, rule_id, aggregate_type, aggregate_id, trigger_agg_seq) DO NOTHING
-				RETURNING execution_id
-			`, execID, tenantID, r.RuleID, aggType, aggID, aggSeq, health.Score, health.EvidenceEventIDs).Scan(&insertedID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue // Already triggered for this exact (rule, aggregate, agg_seq)
-			}
-			if err != nil {
-				return fmt.Errorf("insert workflow execution: %w", err)
-			}
-
-			stepToken := fmt.Sprintf("%s:%s:1", insertedID.String(), r.ActionKind)
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO workflow_steps (
-					step_id, tenant_id, execution_id, step_name, idempotency_token, max_attempts, status
-				) VALUES ($1, $2, $3, $4, $5, 3, 'pending')
-			`, uuid.New(), tenantID, insertedID, r.ActionKind, stepToken); err != nil {
-				return fmt.Errorf("insert workflow step: %w", err)
-			}
-
-			if r.ActionKind == "ai_escalation_brief" {
-				pol := e.aiPolicy
-				if r.RequiresApproval {
-					pol.RequireApproval = true
-				}
-				res, aiErr := ai.ExecuteGuardedBrief(ctx, e.aiProvider, pol, state, health)
-				if aiErr != nil {
-					_, _ = tx.Exec(ctx, `
-						INSERT INTO ai_agent_runs (
-							run_id, tenant_id, execution_id, aggregate_id, model_name,
-							tokens_used, cost_micros, structured_output, approval_status
-						) VALUES ($1, $2, $3, $4, $5, 0, 0, $6::jsonb, 'policy_blocked')
-					`, uuid.New(), tenantID, insertedID, aggID, e.aiProvider.Name(), fmt.Sprintf(`{"error":%q}`, aiErr.Error()))
-					_, _ = tx.Exec(ctx, `UPDATE workflow_executions SET status = 'rejected', updated_at = now() WHERE execution_id = $1`, insertedID)
-					continue
-				}
-				outBytes, _ := json.Marshal(res.Brief)
-				if _, err := tx.Exec(ctx, `
-					INSERT INTO ai_agent_runs (
-						run_id, tenant_id, execution_id, aggregate_id, model_name,
-						tokens_used, cost_micros, structured_output, approval_status
-					) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
-				`, uuid.New(), tenantID, insertedID, aggID, res.ModelName, res.TokensUsed, res.CostMicros, string(outBytes), res.ApprovalStatus); err != nil {
-					return err
-				}
-				if res.ApprovalStatus == "pending_approval" {
-					_, _ = tx.Exec(ctx, `UPDATE workflow_executions SET status = 'awaiting_approval', updated_at = now() WHERE execution_id = $1`, insertedID)
-				}
-			}
-
-			created = append(created, insertedID)
+		for _, t := range triggered {
+			ids = append(ids, t.ExecutionID)
 		}
 		return nil
 	})
-	return created, err
+	return ids, err
+}
+
+// EvaluateAndTriggerTx evaluates enabled tenant rules inside an existing tenant-scoped transaction.
+func (e *Engine) EvaluateAndTriggerTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID uuid.UUID,
+	aggType, aggID string,
+	aggSeq int64,
+	state projection.CustomerState,
+	health intelligence.HealthResult,
+	replayMode bool,
+) ([]TriggeredExecution, error) {
+	if replayMode {
+		return nil, ErrReplaySideEffectBlocked
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT rule_id, name, condition_type, threshold, action_kind, requires_approval
+		FROM workflow_rules
+		WHERE enabled = true
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("load workflow rules: %w", err)
+	}
+	var rules []Rule
+	for rows.Next() {
+		var r Rule
+		r.TenantID = tenantID
+		if err := rows.Scan(&r.RuleID, &r.Name, &r.ConditionType, &r.Threshold, &r.ActionKind, &r.RequiresApproval); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rules = append(rules, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	var created []TriggeredExecution
+	for _, r := range rules {
+		if !ruleMatches(r, state, health) {
+			continue
+		}
+
+		execID := uuid.New()
+		var insertedID uuid.UUID
+		err := tx.QueryRow(ctx, `
+			INSERT INTO workflow_executions (
+				execution_id, tenant_id, rule_id, aggregate_type, aggregate_id,
+				trigger_agg_seq, trigger_score, status, evidence_event_ids
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)
+			ON CONFLICT (tenant_id, rule_id, aggregate_type, aggregate_id, trigger_agg_seq) DO NOTHING
+			RETURNING execution_id
+		`, execID, tenantID, r.RuleID, aggType, aggID, aggSeq, health.Score, health.EvidenceEventIDs).Scan(&insertedID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // Already triggered for this exact (rule, aggregate, agg_seq)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("insert workflow execution: %w", err)
+		}
+
+		stepToken := fmt.Sprintf("%s:%s:1", insertedID.String(), r.ActionKind)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO workflow_steps (
+				step_id, tenant_id, execution_id, step_name, idempotency_token, max_attempts, status
+			) VALUES ($1, $2, $3, $4, $5, 3, 'pending')
+		`, uuid.New(), tenantID, insertedID, r.ActionKind, stepToken); err != nil {
+			return nil, fmt.Errorf("insert workflow step: %w", err)
+		}
+
+		execStatus := "pending"
+		if r.ActionKind == "ai_escalation_brief" {
+			pol := e.aiPolicy
+			if r.RequiresApproval {
+				pol.RequireApproval = true
+			}
+			res, aiErr := ai.ExecuteGuardedBrief(ctx, e.aiProvider, pol, state, health)
+			if aiErr != nil {
+				_, _ = tx.Exec(ctx, `
+					INSERT INTO ai_agent_runs (
+						run_id, tenant_id, execution_id, aggregate_id, model_name,
+						tokens_used, cost_micros, structured_output, approval_status
+					) VALUES ($1, $2, $3, $4, $5, 0, 0, $6::jsonb, 'policy_blocked')
+				`, uuid.New(), tenantID, insertedID, aggID, e.aiProvider.Name(), fmt.Sprintf(`{"error":%q}`, aiErr.Error()))
+				_, _ = tx.Exec(ctx, `UPDATE workflow_executions SET status = 'rejected', updated_at = now() WHERE execution_id = $1`, insertedID)
+				continue
+			}
+			outBytes, _ := json.Marshal(res.Brief)
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO ai_agent_runs (
+					run_id, tenant_id, execution_id, aggregate_id, model_name,
+					tokens_used, cost_micros, structured_output, approval_status
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+			`, uuid.New(), tenantID, insertedID, aggID, res.ModelName, res.TokensUsed, res.CostMicros, string(outBytes), res.ApprovalStatus); err != nil {
+				return nil, err
+			}
+			if res.ApprovalStatus == "pending_approval" {
+				execStatus = "awaiting_approval"
+				_, _ = tx.Exec(ctx, `UPDATE workflow_executions SET status = 'awaiting_approval', updated_at = now() WHERE execution_id = $1`, insertedID)
+			}
+		}
+
+		created = append(created, TriggeredExecution{
+			ExecutionID: insertedID,
+			ActionKind:  r.ActionKind,
+			Status:      execStatus,
+		})
+	}
+	return created, nil
 }
 
 // DispatchStep atomically claims a lease on a pending/failed workflow step and executes it against targetURL.
