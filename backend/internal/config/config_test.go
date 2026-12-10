@@ -31,4 +31,25 @@ func TestLoadFromEnvValidation(t *testing.T) {
 	if cfg.AdminDatabaseURL != cfg.DatabaseURL {
 		t.Fatalf("expected AdminDatabaseURL fallback to DatabaseURL")
 	}
+	if !cfg.DevMockWebhook {
+		t.Fatalf("expected DevMockWebhook enabled by default in development")
+	}
+
+	t.Setenv("SYNCIT_ENV", "production")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("unexpected production config error: %v", err)
+	}
+	if cfg.DevMockWebhook {
+		t.Fatalf("expected DevMockWebhook disabled by default in production")
+	}
+
+	t.Setenv("SYNCIT_DEV_MOCK_WEBHOOK", "true")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("unexpected override config error: %v", err)
+	}
+	if !cfg.DevMockWebhook {
+		t.Fatalf("expected SYNCIT_DEV_MOCK_WEBHOOK=true to override production default")
+	}
 }

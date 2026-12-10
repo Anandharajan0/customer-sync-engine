@@ -29,6 +29,7 @@ type ServerConfig struct {
 	RiverClient       *river.Client[pgx.Tx]
 	Logger            *slog.Logger
 	PprofEnabled      bool
+	DevMockWebhook    bool
 	WebhookSecret     string
 	WorkflowTargetURL string
 	CORSOrigins       []string
@@ -70,6 +71,10 @@ func NewHandler(cfg ServerConfig) http.Handler {
 	mux.HandleFunc("GET /v1/control/workflows", env.handleControlWorkflows)
 	mux.HandleFunc("POST /v1/control/workflows/{id}/approve", env.handleApproveWorkflow)
 	mux.HandleFunc("POST /v1/control/lab/run", env.handleFailureLabRun)
+
+	if cfg.DevMockWebhook {
+		mux.HandleFunc("POST /v1/dev/mock-webhook", handleDevMockWebhook(cfg))
+	}
 
 	if cfg.PprofEnabled {
 		mux.HandleFunc("GET /debug/pprof/", env.requireAuth(pprof.Index))
@@ -185,6 +190,24 @@ func ingestAndRespond(w http.ResponseWriter, ctx context.Context, cfg ServerConf
 	}
 	w.Header().Set("X-Trace-ID", traceID)
 	writeJSON(w, statusCode, receipt)
+}
+
+func handleDevMockWebhook(cfg ServerConfig) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read webhook body"})
+			return
+		}
+		idempKey := r.Header.Get("Idempotency-Key")
+		if cfg.Logger != nil {
+			cfg.Logger.Info("dev mock webhook received", "idempotency_key", idempKey, "body", string(rawBody))
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status":          "delivered",
+			"idempotency_key": idempKey,
+		})
+	}
 }
 
 func extractBearerToken(header string) string {

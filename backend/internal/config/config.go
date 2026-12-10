@@ -21,6 +21,7 @@ type Config struct {
 	WorkerConcurrency int
 	ShutdownTimeout   time.Duration
 	PprofEnabled      bool
+	DevMockWebhook    bool
 	WebhookSecret     string
 	WorkflowTargetURL string
 	CORSOrigins       []string
@@ -28,8 +29,9 @@ type Config struct {
 
 // LoadFromEnv loads configuration from environment variables with safe development defaults.
 func LoadFromEnv() (Config, error) {
+	env := getEnv("SYNCIT_ENV", "development")
 	cfg := Config{
-		Env:               getEnv("SYNCIT_ENV", "development"),
+		Env:               env,
 		APIAddr:           getEnv("SYNCIT_API_ADDR", "127.0.0.1:8080"),
 		LogLevel:          getEnv("SYNCIT_LOG_LEVEL", "info"),
 		DatabaseURL:       os.Getenv("SYNCIT_DATABASE_URL"),
@@ -40,6 +42,7 @@ func LoadFromEnv() (Config, error) {
 		WorkerConcurrency: getEnvInt("SYNCIT_WORKER_MAX_CONCURRENCY", 16),
 		ShutdownTimeout:   getEnvDuration("SYNCIT_SHUTDOWN_TIMEOUT", 15*time.Second),
 		PprofEnabled:      getEnvBool("SYNCIT_PPROF_ENABLED", false),
+		DevMockWebhook:    getEnvBool("SYNCIT_DEV_MOCK_WEBHOOK", strings.EqualFold(env, "development")),
 		WebhookSecret:     os.Getenv("SYNCIT_WEBHOOK_SECRET"),
 		WorkflowTargetURL: os.Getenv("SYNCIT_WORKFLOW_TARGET_URL"),
 		CORSOrigins:       parseCSV(getEnv("SYNCIT_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")),
