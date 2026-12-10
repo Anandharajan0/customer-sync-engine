@@ -50,6 +50,7 @@ func main() {
 		RiverClient:       riverClient,
 		Logger:            logger,
 		PprofEnabled:      cfg.PprofEnabled,
+		DevMockWebhook:    cfg.DevMockWebhook,
 		WebhookSecret:     cfg.WebhookSecret,
 		WorkflowTargetURL: cfg.WorkflowTargetURL,
 		CORSOrigins:       cfg.CORSOrigins,
