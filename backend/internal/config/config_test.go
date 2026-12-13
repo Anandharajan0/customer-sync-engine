@@ -18,6 +18,7 @@ func TestLoadFromEnvValidation(t *testing.T) {
 		t.Fatal("expected error when min conns > max conns")
 	}
 
+	t.Setenv("SYNCIT_ADMIN_DATABASE_URL", "")
 	t.Setenv("SYNCIT_DB_MIN_CONNS", "2")
 	t.Setenv("SYNCIT_DB_MAX_CONNS", "20")
 	t.Setenv("SYNCIT_SHUTDOWN_TIMEOUT", "10s")
