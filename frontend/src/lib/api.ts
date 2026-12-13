@@ -140,7 +140,7 @@ export class SyncitClient {
     target_ledger_seq: number;
     aggregate_id: string;
   }): Promise<ReplayResponse> {
-    return this.request("/v1/control/replays", {
+    return this.request("/v1/control/replay", {
       method: "POST",
       body: JSON.stringify(payload),
     });

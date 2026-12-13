@@ -229,4 +229,44 @@ func TestControlCenterEndpointsAndFailureLab(t *testing.T) {
 	if wfStatus != "pending" || approvalStatus != "approved" || riverJobs < 1 {
 		t.Fatalf("unexpected DB state after approve: wfStatus=%q approvalStatus=%q riverJobs=%d", wfStatus, approvalStatus, riverJobs)
 	}
+
+	// 8. POST /v1/dev/mock-webhook is disabled when DevMockWebhook=false, and returns delivered receipt when enabled.
+	disabledMockResp, err := http.Post(srv.URL+"/v1/dev/mock-webhook", "application/json", bytes.NewBufferString(`{"hello":"world"}`))
+	if err != nil {
+		t.Fatalf("post disabled mock webhook: %v", err)
+	}
+	disabledMockResp.Body.Close()
+	if disabledMockResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when DevMockWebhook=false, got %d", disabledMockResp.StatusCode)
+	}
+
+	devSrv := httptest.NewServer(api.NewHandler(api.ServerConfig{
+		Pool:           tdb.AppPool,
+		Ingestor:       svc,
+		Logger:         observability.NewLogger("test-dev-webhook", "error"),
+		DevMockWebhook: true,
+	}))
+	defer devSrv.Close()
+
+	mockReq, _ := http.NewRequest(http.MethodPost, devSrv.URL+"/v1/dev/mock-webhook", bytes.NewBufferString(`{"execution_id":"`+execID.String()+`"}`))
+	mockReq.Header.Set("Content-Type", "application/json")
+	mockReq.Header.Set("Idempotency-Key", execID.String()+":slack_alert:2")
+	mockResp, err := http.DefaultClient.Do(mockReq)
+	if err != nil {
+		t.Fatalf("post enabled mock webhook: %v", err)
+	}
+	defer mockResp.Body.Close()
+	if mockResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from dev mock webhook, got %d", mockResp.StatusCode)
+	}
+	var mockOut struct {
+		Status         string `json:"status"`
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	if err := json.NewDecoder(mockResp.Body).Decode(&mockOut); err != nil {
+		t.Fatalf("decode mock webhook body: %v", err)
+	}
+	if mockOut.Status != "delivered" || mockOut.IdempotencyKey != execID.String()+":slack_alert:2" {
+		t.Fatalf("unexpected mock webhook response: %+v", mockOut)
+	}
 }
