@@ -121,3 +121,30 @@ func replaceUserAndDB(dsn, user, pass, newDB string) string {
 	}
 	return withDB[:schemeIdx+3] + user + ":" + pass + withDB[atIdx:]
 }
+
+// ReplaceHostPort rewrites the host:port authority segment of a postgres:// DSN.
+func ReplaceHostPort(dsn, hostPort string) string {
+	atIdx := strings.Index(dsn, "@")
+	if atIdx == -1 {
+		return dsn
+	}
+	rest := dsn[atIdx+1:]
+	slashIdx := strings.Index(rest, "/")
+	if slashIdx == -1 {
+		return dsn[:atIdx+1] + hostPort
+	}
+	return dsn[:atIdx+1] + hostPort + rest[slashIdx:]
+}
+
+// HostPortFromDSN extracts the host:port segment from a postgres:// DSN.
+func HostPortFromDSN(dsn string) string {
+	atIdx := strings.Index(dsn, "@")
+	if atIdx == -1 {
+		return ""
+	}
+	rest := dsn[atIdx+1:]
+	if slashIdx := strings.Index(rest, "/"); slashIdx != -1 {
+		return rest[:slashIdx]
+	}
+	return rest
+}
