@@ -86,4 +86,17 @@ Every significant technical choice is documented here with context, alternatives
 - **Why chosen approach is preferable:** PostgreSQL row-level locking on `customer_projections` (plus `INSERT ... ON CONFLICT DO NOTHING` row initialization before `SELECT ... FOR UPDATE`) serializes execution strictly per aggregate inside the exact ACID transaction that updates `state` and `last_applied_agg_seq`. If `agg_seq <= last_applied_agg_seq`, the worker exits idempotently (handling post-commit crash redelivery); if intermediate sequences haven't committed yet or a gap is detected, it snoozes (`river.JobSnooze`) without burning retry attempts; permanent validation/reducer errors wrap `river.JobCancel` (dead-letter/discarded) while transient errors retry with exponential backoff.
 - **Verification:** Real PostgreSQL + River Worker integration tests covering out-of-order job arrival, worker crash before commit, worker crash after commit before ack, panic recovery, and poison-pill isolation.
 
+---
+
+## ADR-008: Deterministic In-Process TCP Fault Proxy for Network Chaos Testing
+- **Status:** Accepted (Phase 8)
+- **What is being built:** A pure-Go TCP fault-injection proxy (`internal/testutil/chaos_proxy.go`) paired with PostgreSQL 16 + River integration tests (`internal/worker/chaos_integration_test.go`) supporting deterministic latency injection, mid-stream TCP `RST` (`SetLinger(0)`), and full connection blackouts between `pgxpool` and PostgreSQL.
+- **Why it is necessary:** Process-level `FaultHooks` verify Go error handling, whereas real production database outages sever sockets mid-query/mid-commit or degrade wire latency. Requiring an external Toxiproxy Docker sidecar (`docker-compose.yml`) prevents chaos tests from running on machines without Docker (e.g., native Windows dev environments) or standard `go test -race ./...` CI runs.
+- **Alternatives considered:**
+  1. *Docker Toxiproxy only:* Requires a Docker daemon and sidecar orchestration, causing chaos tests to be skipped locally and omitted from standard `go test ./...`.
+  2. *Interface/driver mocks:* Cannot exercise real `pgx/v5` TCP wire framing, pool reconnect behavior, or Postgres rollback of aborted sockets.
+- **Why chosen approach is preferable:** Listening on an ephemeral localhost TCP port and forwarding real PostgreSQL wire bytes lets us test actual `pgxpool` + River resilience under real OS TCP resets and latency spikes directly inside `go test -race -count=1 ./...` both locally and in GitHub Actions CI.
+- **Verification:** `TestNetworkChaosMidFlightResetAndLatency` and `TestWorkerRecoveryAfterDatabaseTCPBlackout` executed against PostgreSQL 16 with `-race`, verifying zero partial/leaked writes on aborted sockets, contiguous `agg_seq` under wire latency, and automatic River worker catch-up after DB disconnect/recovery.
+
+
 
