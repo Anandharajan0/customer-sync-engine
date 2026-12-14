@@ -113,6 +113,18 @@ func (s *ReplayService) ExecuteReplay(ctx context.Context, tenantID uuid.UUID, g
 	if gen.Status != "building" {
 		return fmt.Errorf("generation %d status is %q, expected 'building'", generationID, gen.Status)
 	}
+	if gen.ReducerVersion != "v1" && gen.ReducerVersion != "v2" {
+		err := fmt.Errorf("%w: unsupported reducer_version %q", ErrPoisonEvent, gen.ReducerVersion)
+		_ = db.WithTenantTx(ctx, s.pool, tenantID, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(ctx, `
+				UPDATE projection_generations
+				SET status = 'failed', error_message = $3
+				WHERE tenant_id = $1 AND generation_id = $2
+			`, tenantID, generationID, err.Error())
+			return nil
+		})
+		return err
+	}
 
 	replayErr := db.WithTenantTx(ctx, s.pool, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
@@ -132,9 +144,10 @@ func (s *ReplayService) ExecuteReplay(ctx context.Context, tenantID uuid.UUID, g
 		var currentKey aggKey
 		var currentState CustomerState
 		hasCurrent := false
+		hasReduced := false
 
 		flushProjection := func() error {
-			if !hasCurrent {
+			if !hasCurrent || !hasReduced {
 				return nil
 			}
 			stateBytes, err := json.Marshal(currentState)
@@ -195,9 +208,14 @@ func (s *ReplayService) ExecuteReplay(ctx context.Context, tenantID uuid.UUID, g
 				currentKey = k
 				currentState = CustomerState{AggregateID: r.aggID}
 				hasCurrent = true
+				hasReduced = false
 			}
 
 			nextState, err := Reduce(currentState, r.ev, gen.ReducerVersion)
+			if errors.Is(err, ErrPoisonEvent) {
+				// Quarantine-isolated: skip poison ledger rows so healthy customer aggregates still replay cleanly.
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -219,6 +237,7 @@ func (s *ReplayService) ExecuteReplay(ctx context.Context, tenantID uuid.UUID, g
 				return fmt.Errorf("insert replay snapshot: %w", err)
 			}
 			currentState = nextState
+			hasReduced = true
 		}
 
 		if err := flushProjection(); err != nil {
