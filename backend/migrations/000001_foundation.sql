@@ -4,9 +4,9 @@
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'syncit_app') THEN
-        CREATE ROLE syncit_app LOGIN PASSWORD 'syncit_dev_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
-    END IF;
+    CREATE ROLE syncit_app LOGIN PASSWORD 'syncit_dev_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+EXCEPTION
+    WHEN duplicate_object OR unique_violation THEN NULL;
 END
 $$;
 
