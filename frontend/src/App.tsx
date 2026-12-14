@@ -517,19 +517,49 @@ export function App() {
 
       {/* Main Workspace */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Utility Strip */}
-        <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+        {/* Top Utility Strip (Sticky across all tabs) */}
+        <header className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-sm px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h1 className="text-base font-semibold tracking-tight">{TAB_META[tab].title}</h1>
             <p className="text-xs text-[var(--text-muted)]">{TAB_META[tab].subtitle}</p>
           </div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             {lastSyncedAt && (
               <span className="hidden sm:inline-flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)]">
                 <Clock className="h-3 w-3" />
                 {lastSyncedAt}
               </span>
             )}
+            <div
+              role="group"
+              aria-label="Theme appearance"
+              className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                onClick={() => setTheme("light")}
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium cursor-pointer transition-colors ${
+                  theme === "light"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Sun className="h-3 w-3" />
+                Light
+              </button>
+              <button
+                type="button"
+                onClick={() => setTheme("dark")}
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium cursor-pointer transition-colors ${
+                  theme === "dark"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Moon className="h-3 w-3" />
+                Dark
+              </button>
+            </div>
             {tab === "timetravel" && (
               <Button onClick={triggerShadowReplay} disabled={!selectedCustomer || loading}>
                 Run Isolated v2 Replay

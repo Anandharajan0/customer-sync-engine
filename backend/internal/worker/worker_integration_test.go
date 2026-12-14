@@ -352,3 +352,66 @@ func TestReplayIsolationDiffAndConcurrentPromotionRace(t *testing.T) {
 		t.Fatalf("expected exactly 1 promotion winner and 4 losers, got wins=%d losses=%d", wins.Load(), losses.Load())
 	}
 }
+
+func TestReplaySkipsQuarantinedPoisonEvent(t *testing.T) {
+	tdb := testutil.SetupTestDB(t)
+	ctx := context.Background()
+
+	tnt, err := tenant.CreateTenant(ctx, tdb.AppPool, "acme-poison-replay", "Acme Poison Replay")
+	if err != nil {
+		t.Fatalf("create tenant: %v", err)
+	}
+	rc := startTestWorker(t, tdb, worker.FaultHooks{})
+	svc := ingestion.NewService(tdb.AppPool, rc, 16, ingestion.FaultHooks{})
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	if _, err := svc.Ingest(ctx, ingestion.IngestRequest{
+		TenantID: tnt.TenantID, Source: "salesforce", IdempotencyKey: "ok_1",
+		EventType: "account.created", AggregateType: "customer", AggregateID: "cust_ok",
+		OccurredAt: t0, SchemaVersion: 1,
+		Payload: json.RawMessage(`{"account_name":"HealthyCo","seat_count":20,"active_users_30d":6}`),
+	}); err != nil {
+		t.Fatalf("ingest ok_1: %v", err)
+	}
+	if _, err := svc.Ingest(ctx, ingestion.IngestRequest{
+		TenantID: tnt.TenantID, Source: "webhook", IdempotencyKey: "poison_1",
+		EventType: "invoice.paid", AggregateType: "customer", AggregateID: "cust_bad",
+		OccurredAt: t0.Add(time.Minute), SchemaVersion: 1,
+		Payload: json.RawMessage(`{"__poison":true}`),
+	}); err != nil {
+		t.Fatalf("ingest poison_1: %v", err)
+	}
+
+	waitUntil(t, 10*time.Second, func() bool {
+		var projSeq, dlq int
+		_ = db.WithTenantTx(ctx, tdb.AppPool, tnt.TenantID, func(tx pgx.Tx) error {
+			_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(last_applied_agg_seq), 0) FROM customer_projections WHERE aggregate_id = 'cust_ok'`).Scan(&projSeq)
+			return tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_dlq_anomalies`).Scan(&dlq)
+		})
+		return projSeq == 1 && dlq == 1
+	}, "live projection and DLQ anomaly settled")
+
+	replaySvc := projection.NewReplayService(tdb.AppPool, func(state projection.CustomerState, scorerVer, reducerVer string) (int, string, []byte, []uuid.UUID, error) {
+		res, err := intelligence.Score(state, scorerVer, reducerVer)
+		if err != nil {
+			return 0, "", nil, nil, err
+		}
+		b, _ := json.Marshal(res.Explanation)
+		return res.Score, string(res.RiskTier), b, res.EvidenceEventIDs, nil
+	})
+
+	gen2, err := replaySvc.CreateGeneration(ctx, tnt.TenantID, "v2", "v2", 0)
+	if err != nil {
+		t.Fatalf("create gen2: %v", err)
+	}
+	if err := replaySvc.ExecuteReplay(ctx, tnt.TenantID, gen2.GenerationID, nil); err != nil {
+		t.Fatalf("expected replay to skip quarantined poison event and finish cleanly, got: %v", err)
+	}
+	diff, err := replaySvc.CompareGenerations(ctx, tnt.TenantID, 1, gen2.GenerationID, "customer", "cust_ok")
+	if err != nil {
+		t.Fatalf("compare healthy aggregate across gen1 and gen2: %v", err)
+	}
+	if diff.ScoreA == diff.ScoreB {
+		t.Fatalf("expected v1 vs v2 diff on healthy aggregate (30%% utilization), got both %d", diff.ScoreA)
+	}
+}
