@@ -67,6 +67,41 @@ export interface WorkflowRow {
   ai_output?: Record<string, unknown>;
 }
 
+export interface AnomalyRow {
+  anomaly_id: string;
+  event_id?: string;
+  river_job_id?: number;
+  aggregate_type: string;
+  aggregate_id: string;
+  agg_seq?: number;
+  failure_class: string;
+  error_message: string;
+  created_at: string;
+}
+
+export interface GenerationRow {
+  tenant_id: string;
+  generation_id: number;
+  status: string;
+  reducer_version: string;
+  scorer_version: string;
+  target_ledger_seq: number;
+  error_message?: string;
+  created_at: string;
+  promoted_at?: string;
+}
+
+export interface WorkflowRuleRow {
+  rule_id: string;
+  name: string;
+  condition_type: "score_below" | "unresolved_payment_failure" | "risk_tier_critical";
+  threshold: number;
+  action_kind: "slack_alert" | "hubspot_task" | "ai_escalation_brief";
+  requires_approval: boolean;
+  enabled: boolean;
+  created_at: string;
+}
+
 export interface LabRunResult {
   scenario: string;
   aggregate_id: string;
@@ -122,12 +157,44 @@ export class SyncitClient {
     return this.request("/v1/control/events");
   }
 
+  getAnomalies(): Promise<{ anomalies: AnomalyRow[] }> {
+    return this.request("/v1/control/anomalies");
+  }
+
   getCustomers(): Promise<{ customers: CustomerRow[] }> {
     return this.request("/v1/control/customers");
   }
 
   getTimeline(aggId: string): Promise<{ aggregate_id: string; snapshots: HealthSnapshot[] }> {
     return this.request(`/v1/control/customers/${encodeURIComponent(aggId)}/timeline`);
+  }
+
+  getGenerations(): Promise<{ generations: GenerationRow[] }> {
+    return this.request("/v1/control/generations");
+  }
+
+  getRules(): Promise<{ rules: WorkflowRuleRow[] }> {
+    return this.request("/v1/control/rules");
+  }
+
+  createRule(payload: {
+    name: string;
+    condition_type: string;
+    threshold: number;
+    action_kind: string;
+    requires_approval: boolean;
+  }): Promise<WorkflowRuleRow> {
+    return this.request("/v1/control/rules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  toggleRule(ruleId: string, enabled: boolean): Promise<{ rule_id: string; enabled: boolean }> {
+    return this.request(`/v1/control/rules/${ruleId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
   }
 
   getWorkflows(): Promise<{ workflows: WorkflowRow[] }> {

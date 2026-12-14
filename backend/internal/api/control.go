@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -143,6 +144,254 @@ func (h *handlerEnv) handleControlEvents(w http.ResponseWriter, r *http.Request)
 		out = []eventRow{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": out})
+}
+
+func (h *handlerEnv) handleControlAnomalies(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	type anomalyRow struct {
+		AnomalyID     uuid.UUID  `json:"anomaly_id"`
+		EventID       *uuid.UUID `json:"event_id,omitempty"`
+		RiverJobID    *int64     `json:"river_job_id,omitempty"`
+		AggregateType string     `json:"aggregate_type"`
+		AggregateID   string     `json:"aggregate_id"`
+		AggSeq        *int64     `json:"agg_seq,omitempty"`
+		FailureClass  string     `json:"failure_class"`
+		ErrorMessage  string     `json:"error_message"`
+		CreatedAt     time.Time  `json:"created_at"`
+	}
+
+	var out []anomalyRow
+	err := db.WithTenantTx(r.Context(), h.cfg.Pool, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(r.Context(), `
+			SELECT anomaly_id, event_id, river_job_id, aggregate_type, aggregate_id, agg_seq,
+			       failure_class, error_message, created_at
+			FROM event_dlq_anomalies
+			ORDER BY created_at DESC
+			LIMIT 50
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row anomalyRow
+			if err := rows.Scan(
+				&row.AnomalyID, &row.EventID, &row.RiverJobID, &row.AggregateType, &row.AggregateID, &row.AggSeq,
+				&row.FailureClass, &row.ErrorMessage, &row.CreatedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, row)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if out == nil {
+		out = []anomalyRow{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"anomalies": out})
+}
+
+func (h *handlerEnv) handleControlGenerations(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var out []projection.Generation
+	err := db.WithTenantTx(r.Context(), h.cfg.Pool, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(r.Context(), `
+			SELECT tenant_id, generation_id, status, reducer_version, scorer_version,
+			       COALESCE(target_ledger_seq, 0), error_message, created_at, promoted_at
+			FROM projection_generations
+			ORDER BY generation_id DESC
+			LIMIT 25
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var g projection.Generation
+			if err := rows.Scan(
+				&g.TenantID, &g.GenerationID, &g.Status, &g.ReducerVersion, &g.ScorerVersion,
+				&g.TargetLedgerSeq, &g.ErrorMessage, &g.CreatedAt, &g.PromotedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, g)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if out == nil {
+		out = []projection.Generation{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"generations": out})
+}
+
+func (h *handlerEnv) handleControlRules(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	type ruleRow struct {
+		RuleID           uuid.UUID `json:"rule_id"`
+		Name             string    `json:"name"`
+		ConditionType    string    `json:"condition_type"`
+		Threshold        int       `json:"threshold"`
+		ActionKind       string    `json:"action_kind"`
+		RequiresApproval bool      `json:"requires_approval"`
+		Enabled          bool      `json:"enabled"`
+		CreatedAt        time.Time `json:"created_at"`
+	}
+	var out []ruleRow
+	err := db.WithTenantTx(r.Context(), h.cfg.Pool, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(r.Context(), `
+			SELECT rule_id, name, condition_type, threshold, action_kind, requires_approval, enabled, created_at
+			FROM workflow_rules
+			ORDER BY created_at DESC
+			LIMIT 50
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row ruleRow
+			if err := rows.Scan(
+				&row.RuleID, &row.Name, &row.ConditionType, &row.Threshold,
+				&row.ActionKind, &row.RequiresApproval, &row.Enabled, &row.CreatedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, row)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if out == nil {
+		out = []ruleRow{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": out})
+}
+
+func (h *handlerEnv) handleCreateRule(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name             string `json:"name"`
+		ConditionType    string `json:"condition_type"`
+		Threshold        int    `json:"threshold"`
+		ActionKind       string `json:"action_kind"`
+		RequiresApproval bool   `json:"requires_approval"`
+		Enabled          *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rule name is required"})
+		return
+	}
+	switch req.ConditionType {
+	case "score_below", "unresolved_payment_failure", "risk_tier_critical":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid condition_type"})
+		return
+	}
+	switch req.ActionKind {
+	case "slack_alert", "hubspot_task", "ai_escalation_brief":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid action_kind"})
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	eng := workflow.NewEngine(h.cfg.Pool, nil, nil, ai.Policy{})
+	rule, err := eng.CreateRule(r.Context(), workflow.Rule{
+		TenantID:         tenantID,
+		Name:             name,
+		ConditionType:    req.ConditionType,
+		Threshold:        req.Threshold,
+		ActionKind:       req.ActionKind,
+		RequiresApproval: req.RequiresApproval,
+		Enabled:          enabled,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"rule_id":           rule.RuleID,
+		"name":              rule.Name,
+		"condition_type":    rule.ConditionType,
+		"threshold":         rule.Threshold,
+		"action_kind":       rule.ActionKind,
+		"requires_approval": rule.RequiresApproval,
+		"enabled":           rule.Enabled,
+	})
+}
+
+func (h *handlerEnv) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	ruleID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid rule id"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+
+	var updated int64
+	err = db.WithTenantTx(r.Context(), h.cfg.Pool, tenantID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(r.Context(), `
+			UPDATE workflow_rules SET enabled = $2 WHERE rule_id = $1
+		`, ruleID, req.Enabled)
+		if err != nil {
+			return err
+		}
+		updated = tag.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if updated == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "workflow rule not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rule_id": ruleID,
+		"enabled": req.Enabled,
+	})
 }
 
 func (h *handlerEnv) handleControlCustomers(w http.ResponseWriter, r *http.Request) {

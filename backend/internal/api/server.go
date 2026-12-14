@@ -28,6 +28,7 @@ type ServerConfig struct {
 	Ingestor          *ingestion.Service
 	RiverClient       *river.Client[pgx.Tx]
 	Logger            *slog.Logger
+	Metrics           *observability.Metrics
 	PprofEnabled      bool
 	DevMockWebhook    bool
 	WebhookSecret     string
@@ -41,6 +42,9 @@ type handlerEnv struct {
 
 // NewHandler builds the HTTP router for health checks, event ingestion, webhooks, control center APIs, and diagnostics.
 func NewHandler(cfg ServerConfig) http.Handler {
+	if cfg.Metrics == nil {
+		cfg.Metrics = observability.NewMetrics()
+	}
 	mux := http.NewServeMux()
 	env := &handlerEnv{cfg: cfg}
 
@@ -58,16 +62,27 @@ func NewHandler(cfg ServerConfig) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
 
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		cfg.Metrics.WritePrometheus(w, cfg.Pool)
+	})
+
 	mux.HandleFunc("POST /v1/events", handleIngestEvent(cfg))
 	mux.HandleFunc("POST /v1/webhooks/{source}", handleIngestWebhook(cfg))
 
 	// Control Center & Time-Travel APIs
 	mux.HandleFunc("GET /v1/control/overview", env.handleControlOverview)
 	mux.HandleFunc("GET /v1/control/events", env.handleControlEvents)
+	mux.HandleFunc("GET /v1/control/anomalies", env.handleControlAnomalies)
 	mux.HandleFunc("GET /v1/control/customers", env.handleControlCustomers)
 	mux.HandleFunc("GET /v1/control/customers/{id}/timeline", env.handleCustomerTimeline)
+	mux.HandleFunc("GET /v1/control/generations", env.handleControlGenerations)
 	mux.HandleFunc("POST /v1/control/replay", env.handleControlReplay)
 	mux.HandleFunc("POST /v1/control/generations/{id}/promote", env.handlePromoteGeneration)
+	mux.HandleFunc("GET /v1/control/rules", env.handleControlRules)
+	mux.HandleFunc("POST /v1/control/rules", env.handleCreateRule)
+	mux.HandleFunc("PATCH /v1/control/rules/{id}", env.handleUpdateRule)
 	mux.HandleFunc("GET /v1/control/workflows", env.handleControlWorkflows)
 	mux.HandleFunc("POST /v1/control/workflows/{id}/approve", env.handleApproveWorkflow)
 	mux.HandleFunc("POST /v1/control/lab/run", env.handleFailureLabRun)
@@ -84,7 +99,7 @@ func NewHandler(cfg ServerConfig) http.Handler {
 		mux.HandleFunc("GET /debug/pprof/trace", env.requireAuth(pprof.Trace))
 	}
 
-	return corsMiddleware(cfg.CORSOrigins, mux)
+	return corsMiddleware(cfg.CORSOrigins, metricsMiddleware(cfg.Metrics, mux))
 }
 
 func handleIngestEvent(cfg ServerConfig) http.HandlerFunc {
@@ -171,13 +186,17 @@ func ingestAndRespond(w http.ResponseWriter, ctx context.Context, cfg ServerConf
 	if err != nil {
 		switch {
 		case errors.Is(err, ingestion.ErrBackpressure):
+			cfg.Metrics.IncIngest("backpressure")
 			w.Header().Set("Retry-After", "1")
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"status": "rate_limited", "error": err.Error()})
 		case errors.Is(err, ingestion.ErrValidation):
+			cfg.Metrics.IncIngest("invalid")
 			writeJSON(w, http.StatusBadRequest, map[string]string{"status": "invalid_request", "error": err.Error()})
 		case errors.Is(err, ingestion.ErrIdempotencyConflict):
+			cfg.Metrics.IncIngest("conflict")
 			writeJSON(w, http.StatusConflict, map[string]string{"status": "idempotency_conflict", "error": err.Error()})
 		default:
+			cfg.Metrics.IncIngest("error")
 			cfg.Logger.Error("ingestion failed", "tenant_id", req.TenantID, "trace_id", traceID, "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "internal_error", "error": "ingestion failed"})
 		}
@@ -186,7 +205,10 @@ func ingestAndRespond(w http.ResponseWriter, ctx context.Context, cfg ServerConf
 
 	statusCode := http.StatusAccepted
 	if receipt.Status == ingestion.StatusDuplicateAccepted {
+		cfg.Metrics.IncIngest("duplicate")
 		statusCode = http.StatusOK
+	} else {
+		cfg.Metrics.IncIngest("accepted")
 	}
 	w.Header().Set("X-Trace-ID", traceID)
 	writeJSON(w, statusCode, receipt)
@@ -233,6 +255,29 @@ func (h *handlerEnv) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func metricsMiddleware(m *observability.Metrics, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		route := r.Pattern
+		if route == "" {
+			route = r.Method + " " + r.URL.Path
+		}
+		m.ObserveHTTP(route, rec.status, time.Since(start))
+	})
+}
+
 func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(allowedOrigins))
 	for _, origin := range allowedOrigins {
@@ -247,7 +292,7 @@ func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 			if _, ok := allowed[origin]; ok {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 			}
 			if r.Method == http.MethodOptions {
