@@ -39,6 +39,7 @@ type ProcessAggregateEventWorker struct {
 	wfEngine          *workflow.Engine
 	riverClient       *river.Client[pgx.Tx]
 	workflowTargetURL string
+	metrics           *observability.Metrics
 }
 
 // NewProcessAggregateEventWorker constructs a distributed projection worker.
@@ -55,6 +56,12 @@ func (w *ProcessAggregateEventWorker) WithWorkflows(engine *workflow.Engine, rc 
 	w.wfEngine = engine
 	w.riverClient = rc
 	w.workflowTargetURL = targetURL
+	return w
+}
+
+// WithMetrics attaches an in-process observability metrics registry to the projection worker.
+func (w *ProcessAggregateEventWorker) WithMetrics(m *observability.Metrics) *ProcessAggregateEventWorker {
+	w.metrics = m
 	return w
 }
 
@@ -248,12 +255,14 @@ func (w *ProcessAggregateEventWorker) Work(ctx context.Context, job *river.Job[j
 	})
 
 	if snooze {
+		w.metrics.IncWorker("projection", "snoozed")
 		if w.hooks.OnSnooze != nil {
 			w.hooks.OnSnooze(ctx, args)
 		}
 		return river.JobSnooze(50 * time.Millisecond)
 	}
 	if poisonErr != nil {
+		w.metrics.IncWorker("projection", "poison_dlq")
 		// Record anomaly in a separate committed tx, then permanently cancel the River job.
 		_ = db.WithTenantTx(ctx, w.pool, args.TenantID, func(tx pgx.Tx) error {
 			_, recErr := tx.Exec(ctx, `
@@ -267,9 +276,11 @@ func (w *ProcessAggregateEventWorker) Work(ctx context.Context, job *river.Job[j
 		return river.JobCancel(poisonErr)
 	}
 	if err != nil {
+		w.metrics.IncWorker("projection", "failed")
 		return err
 	}
 
+	w.metrics.IncWorker("projection", "succeeded")
 	if w.hooks.AfterCommit != nil {
 		if err := w.hooks.AfterCommit(ctx, args); err != nil {
 			return err

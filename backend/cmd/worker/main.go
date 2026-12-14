@@ -43,10 +43,12 @@ func main() {
 		MaxCostMicros: 5000,
 	})
 
-	projWorker := worker.NewProcessAggregateEventWorker(pool, logger, worker.FaultHooks{})
+	metrics := observability.NewMetrics()
+	projWorker := worker.NewProcessAggregateEventWorker(pool, logger, worker.FaultHooks{}).WithMetrics(metrics)
+	dispatchWorker := worker.NewDispatchWorkflowStepWorker(wfEngine, logger).WithMetrics(metrics)
 	workers := river.NewWorkers()
 	river.AddWorker(workers, projWorker)
-	river.AddWorker(workers, worker.NewDispatchWorkflowStepWorker(wfEngine, logger))
+	river.AddWorker(workers, dispatchWorker)
 
 	riverClient, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
 		Queues: map[string]river.QueueConfig{

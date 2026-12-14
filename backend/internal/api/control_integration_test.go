@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -268,5 +270,172 @@ func TestControlCenterEndpointsAndFailureLab(t *testing.T) {
 	}
 	if mockOut.Status != "delivered" || mockOut.IdempotencyKey != execID.String()+":slack_alert:2" {
 		t.Fatalf("unexpected mock webhook response: %+v", mockOut)
+	}
+}
+
+func TestControlRulesGenerationsAnomaliesAndMetrics(t *testing.T) {
+	tdb := testutil.SetupTestDB(t)
+	ctx := context.Background()
+
+	t1, err := tenant.CreateTenant(ctx, tdb.AppPool, "tenant-one", "Tenant One")
+	if err != nil {
+		t.Fatalf("create tenant 1: %v", err)
+	}
+	k1, err := tenant.IssueAPIKey(ctx, tdb.AppPool, t1.TenantID, "k1")
+	if err != nil {
+		t.Fatalf("issue key 1: %v", err)
+	}
+
+	t2, err := tenant.CreateTenant(ctx, tdb.AppPool, "tenant-two", "Tenant Two")
+	if err != nil {
+		t.Fatalf("create tenant 2: %v", err)
+	}
+	k2, err := tenant.IssueAPIKey(ctx, tdb.AppPool, t2.TenantID, "k2")
+	if err != nil {
+		t.Fatalf("issue key 2: %v", err)
+	}
+
+	rc, err := river.NewClient(riverpgxv5.New(tdb.AppPool), &river.Config{})
+	if err != nil {
+		t.Fatalf("river client: %v", err)
+	}
+	svc := ingestion.NewService(tdb.AppPool, rc, 16, ingestion.FaultHooks{})
+	metrics := observability.NewMetrics()
+	srv := httptest.NewServer(api.NewHandler(api.ServerConfig{
+		Pool:     tdb.AppPool,
+		Ingestor: svc,
+		Logger:   observability.NewLogger("test-ctrl-ext", "error"),
+		Metrics:  metrics,
+	}))
+	defer srv.Close()
+
+	doAuth := func(key, method, path, body string) *http.Response {
+		req, _ := http.NewRequest(method, srv.URL+path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Create rule validation error -> 400.
+	badRuleResp := doAuth(k1.RawKey, http.MethodPost, "/v1/control/rules", `{"name":"x","condition_type":"bad_cond","action_kind":"slack_alert"}`)
+	badRuleResp.Body.Close()
+	if badRuleResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid rule condition, got %d", badRuleResp.StatusCode)
+	}
+
+	// 2. Create valid rule for tenant 1 -> 201, toggle with PATCH, verify tenant 2 isolation (404).
+	createRuleResp := doAuth(k1.RawKey, http.MethodPost, "/v1/control/rules", `{"name":"Low Health Alert","condition_type":"score_below","threshold":55,"action_kind":"slack_alert","requires_approval":false}`)
+	defer createRuleResp.Body.Close()
+	if createRuleResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating rule, got %d", createRuleResp.StatusCode)
+	}
+	var created struct {
+		RuleID  string `json:"rule_id"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(createRuleResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created rule: %v", err)
+	}
+	if created.RuleID == "" || !created.Enabled {
+		t.Fatalf("unexpected created rule payload: %+v", created)
+	}
+
+	crossTenantPatch := doAuth(k2.RawKey, http.MethodPatch, "/v1/control/rules/"+created.RuleID, `{"enabled":false}`)
+	crossTenantPatch.Body.Close()
+	if crossTenantPatch.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when tenant 2 patches tenant 1 rule, got %d", crossTenantPatch.StatusCode)
+	}
+
+	patchResp := doAuth(k1.RawKey, http.MethodPatch, "/v1/control/rules/"+created.RuleID, `{"enabled":false}`)
+	defer patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 toggling rule, got %d", patchResp.StatusCode)
+	}
+
+	rulesResp := doAuth(k1.RawKey, http.MethodGet, "/v1/control/rules", "")
+	defer rulesResp.Body.Close()
+	var rulesOut struct {
+		Rules []struct {
+			RuleID  string `json:"rule_id"`
+			Enabled bool   `json:"enabled"`
+		} `json:"rules"`
+	}
+	if err := json.NewDecoder(rulesResp.Body).Decode(&rulesOut); err != nil {
+		t.Fatalf("decode rules list: %v", err)
+	}
+	if len(rulesOut.Rules) != 1 || rulesOut.Rules[0].Enabled {
+		t.Fatalf("expected 1 disabled rule for tenant 1, got %+v", rulesOut.Rules)
+	}
+
+	// 3. Generations endpoint returns initial active gen_1.
+	genResp := doAuth(k1.RawKey, http.MethodGet, "/v1/control/generations", "")
+	defer genResp.Body.Close()
+	if genResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from generations, got %d", genResp.StatusCode)
+	}
+	var gensOut struct {
+		Generations []struct {
+			GenerationID int64  `json:"generation_id"`
+			Status       string `json:"status"`
+		} `json:"generations"`
+	}
+	if err := json.NewDecoder(genResp.Body).Decode(&gensOut); err != nil {
+		t.Fatalf("decode generations: %v", err)
+	}
+	if len(gensOut.Generations) != 1 || gensOut.Generations[0].GenerationID != 1 || gensOut.Generations[0].Status != "active" {
+		t.Fatalf("unexpected generations response: %+v", gensOut.Generations)
+	}
+
+	// 4. Anomalies endpoint returns DLQ rows scoped by tenant RLS.
+	if err := db.WithTenantTx(ctx, tdb.AppPool, t1.TenantID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO event_dlq_anomalies (anomaly_id, tenant_id, aggregate_type, aggregate_id, agg_seq, failure_class, error_message)
+			VALUES ($1, $2, 'customer', 'cust_poison', 1, 'permanent', 'explicit poison marker')
+		`, uuid.New(), t1.TenantID)
+		return err
+	}); err != nil {
+		t.Fatalf("seed dlq anomaly: %v", err)
+	}
+
+	t1AnomResp := doAuth(k1.RawKey, http.MethodGet, "/v1/control/anomalies", "")
+	defer t1AnomResp.Body.Close()
+	var t1Anom struct {
+		Anomalies []struct {
+			AggregateID  string `json:"aggregate_id"`
+			FailureClass string `json:"failure_class"`
+		} `json:"anomalies"`
+	}
+	_ = json.NewDecoder(t1AnomResp.Body).Decode(&t1Anom)
+	if len(t1Anom.Anomalies) != 1 || t1Anom.Anomalies[0].AggregateID != "cust_poison" {
+		t.Fatalf("expected 1 anomaly for tenant 1, got %+v", t1Anom.Anomalies)
+	}
+
+	t2AnomResp := doAuth(k2.RawKey, http.MethodGet, "/v1/control/anomalies", "")
+	defer t2AnomResp.Body.Close()
+	var t2Anom struct {
+		Anomalies []any `json:"anomalies"`
+	}
+	_ = json.NewDecoder(t2AnomResp.Body).Decode(&t2Anom)
+	if len(t2Anom.Anomalies) != 0 {
+		t.Fatalf("expected 0 anomalies for tenant 2 under RLS, got %d", len(t2Anom.Anomalies))
+	}
+
+	// 5. /metrics exposes Prometheus text telemetry + pgxpool gauges.
+	metricsResp, err := http.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("get /metrics: %v", err)
+	}
+	defer metricsResp.Body.Close()
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /metrics, got %d", metricsResp.StatusCode)
+	}
+	bodyBytes, _ := io.ReadAll(metricsResp.Body)
+	bodyText := string(bodyBytes)
+	if !strings.Contains(bodyText, "syncit_http_requests_total") || !strings.Contains(bodyText, "syncit_db_pool_total_conns") {
+		t.Fatalf("expected Prometheus metrics in /metrics output, got:\n%s", bodyText)
 	}
 }

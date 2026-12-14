@@ -98,5 +98,20 @@ Every significant technical choice is documented here with context, alternatives
 - **Why chosen approach is preferable:** Listening on an ephemeral localhost TCP port and forwarding real PostgreSQL wire bytes lets us test actual `pgxpool` + River resilience under real OS TCP resets and latency spikes directly inside `go test -race -count=1 ./...` both locally and in GitHub Actions CI.
 - **Verification:** `TestNetworkChaosMidFlightResetAndLatency` and `TestWorkerRecoveryAfterDatabaseTCPBlackout` executed against PostgreSQL 16 with `-race`, verifying zero partial/leaked writes on aborted sockets, contiguous `agg_seq` under wire latency, and automatic River worker catch-up after DB disconnect/recovery.
 
+---
+
+## ADR-009: Lock-Free In-Process Prometheus Metrics & Full Control-Plane Mutations
+- **Status:** Accepted (Phase 8)
+- **What is being built:**
+  1. A dependency-free Prometheus/OpenMetrics exposition registry (`internal/observability/metrics.go`) exposed at `GET /metrics` covering HTTP request latency histograms, ingestion outcome counters, River worker job counters, and live `pgxpool.Stat()` connection gauges.
+  2. Tenant-scoped Control-Plane endpoints (`GET/POST /v1/control/rules`, `PATCH /v1/control/rules/{id}`, `GET /v1/control/generations`, `GET /v1/control/anomalies`) backed by PostgreSQL RLS (`db.WithTenantTx`).
+- **Why it is necessary:** Production services require scrapeable latency/throughput/pool telemetry without external collector lock-in, and Control Center operators need full visibility into quarantined DLQ poison anomalies, historical replay generations, and automated workflow rules without resorting to manual SQL edits.
+- **Alternatives considered:**
+  1. *Adding heavy OpenTelemetry + Prometheus client dependency trees:* Increases build/vuln surface area across transitive Go dependencies for functionality easily expressed with atomic counters and fixed histogram buckets.
+  2. *Read-only UI with CLI/SQL rule seeding:* Prevents live operational rule toggles and hides shadow generation history across browser reloads.
+- **Why chosen approach is preferable:** Fixed-bucket atomic histograms add zero external module risk (`govulncheck` clean), `pgxpool.Stat()` renders real connection pressure on every scrape, and RLS-enforced control endpoints reuse the exact `workflow_rules`, `projection_generations`, and `event_dlq_anomalies` tables safely.
+- **Verification:** `internal/observability/metrics_test.go` unit tests, real PostgreSQL integration tests in `internal/api/control_integration_test.go` (covering rule creation/validation/toggle, cross-tenant RLS isolation, generations list, DLQ anomalies, and `/metrics`), `go test -race -count=1 ./...`, and `npm run build`.
+
+
 
 

@@ -44,11 +44,13 @@ func main() {
 	}
 
 	ingestor := ingestion.NewService(pool, riverClient, cfg.IngestMaxInflight, ingestion.FaultHooks{})
+	metrics := observability.NewMetrics()
 	handler := api.NewHandler(api.ServerConfig{
 		Pool:              pool,
 		Ingestor:          ingestor,
 		RiverClient:       riverClient,
 		Logger:            logger,
+		Metrics:           metrics,
 		PprofEnabled:      cfg.PprofEnabled,
 		DevMockWebhook:    cfg.DevMockWebhook,
 		WebhookSecret:     cfg.WebhookSecret,
